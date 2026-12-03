@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Agent, AgentStatus } from '@cocoon/protocol';
+import { MAX_ATTACHMENTS, type Agent, type AgentStatus } from '@cocoon/protocol';
 import { ActivityLog } from './activity.ts';
 import type { AgentManager } from './agents/manager.ts';
 import { EventBus } from './events.ts';
@@ -11,7 +11,7 @@ import type { SandboxManager } from './sandbox/manager.ts';
 import type { WorkspaceService as FilesService } from './sandbox/workspace.ts';
 import { SettingsService } from './settings.ts';
 import { Store, type SandboxRecord } from './store.ts';
-import { attachmentName, detectImageType, TaskService } from './tasks.ts';
+import { attachmentName, detectAttachmentType, detectImageType, TaskService } from './tasks.ts';
 import { WorkspaceService } from './workspaces.ts';
 
 let dir: string;
@@ -35,23 +35,37 @@ function engine() {
   let spawnGate: Promise<void> = Promise.resolve();
   let shGate: Promise<void> = Promise.resolve();
   let checkGate: Promise<void> = Promise.resolve();
+  let createGate: Promise<void> = Promise.resolve();
   // Loop tests: results of the requirement check (first in, first out; default = met), and what the agents were sent.
   const checkResults: ({ exitCode: number; output: string } | Error)[] = [];
   const checked: string[] = [];
-  const spawned: { id: string; kind: string; prompt?: string }[] = [];
+  const spawned: { id: string; kind: string; prompt?: string; model?: string; contextWindow?: number; args?: string[]; env?: Record<string, string> }[] = [];
   const sent: string[] = [];
   // What shell commands in the sandbox print: the verdict file of a review agent in the review tests.
   let shOutput = '';
-  const hold = (which: 'spawn' | 'sh' | 'check') => {
+  // The plan file of a planning agent (undefined: there is none).
+  let planFile: string | undefined;
+  let planRead = { truncated: false, encoding: 'utf8' };
+  const writePlan = (content: string | undefined, read: { truncated?: boolean; encoding?: string } = {}) => {
+    planFile = content;
+    planRead = { truncated: false, encoding: 'utf8', ...read };
+  };
+  // Further files in the sandbox by path (the planner's designs), as files.list and files.read see them.
+  const sandboxFiles = new Map<string, { content: string; encoding?: 'utf8' | 'base64'; truncated?: boolean; type?: string }>();
+  // Set to make files.list or sandboxes.sh fail (a broken sandbox, a missing folder).
+  const faults: { list?: Error; sh?: Error } = {};
+  const hold = (which: 'spawn' | 'sh' | 'check' | 'create') => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     if (which === 'spawn') spawnGate = gate;
     else if (which === 'check') checkGate = gate;
+    else if (which === 'create') createGate = gate;
     else shGate = gate;
     return release;
   };
   const sandboxes = {
     create: async (_p: unknown, opts: { taskId?: string }) => {
+      await createGate;
       const record = { id: `sb_${++sandboxNo}`, name: 'x', status: 'running', workdir: '/workspace', taskId: opts.taskId, workspaceId: ws.id, createdAt: 'x', proxyToken: 't' } as unknown as SandboxRecord;
       store.putSandbox(record);
       return record;
@@ -59,6 +73,7 @@ function engine() {
     start: async () => undefined,
     delete: async (id: string) => store.deleteSandbox(id),
     sh: async (_id: string, _script: string, env?: Record<string, string>) => {
+      if (faults.sh) throw faults.sh;
       if (env?.TARGET) dropped.push(env.TARGET);
       await shGate;
       return shOutput;
@@ -75,12 +90,28 @@ function engine() {
     write: async (p: { path: string; content: string }) => {
       written.push({ path: p.path, content: p.content });
     },
+    list: async (_sandboxId: string, path: string) => {
+      if (faults.list) throw faults.list;
+      return {
+        path,
+        entries: [...sandboxFiles]
+          .filter(([file]) => file.startsWith(`${path}/`))
+          .map(([file, f]) => ({ name: file.slice(path.length + 1), type: f.type ?? 'file', size: f.content.length, modifiedAt: 'x' }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      };
+    },
+    read: async (_sandboxId: string, path: string) => {
+      const file = sandboxFiles.get(path);
+      if (file) return { path, size: file.content.length, truncated: false, encoding: 'utf8', ...file };
+      if (planFile === undefined) throw new Error(`${path} not found`);
+      return { path, content: planFile, size: planFile.length, ...planRead };
+    },
   } as unknown as FilesService;
   const agents = {
-    spawn: async (p: { sandboxId: string; kind: string; prompt?: string }) => {
+    spawn: async (p: { sandboxId: string; kind: string; prompt?: string; model?: string; contextWindow?: number; args?: string[]; env?: Record<string, string> }) => {
       await spawnGate;
       const agent = { id: `ag_${++agentNo}`, sandboxId: p.sandboxId, kind: p.kind, status: 'working' } as Agent;
-      spawned.push({ id: agent.id, kind: p.kind, prompt: p.prompt });
+      spawned.push({ id: agent.id, kind: p.kind, prompt: p.prompt, model: p.model, contextWindow: p.contextWindow, args: p.args, env: p.env });
       store.putAgent(agent);
       return agent;
     },
@@ -110,7 +141,7 @@ function engine() {
   const verdict = (value: 'approved' | 'changes_requested' | 'missing', summary = 'Add a test for the empty case') => {
     shOutput = value === 'missing' ? '' : JSON.stringify({ verdict: value, summary });
   };
-  return { store, tasks, settings, workspaces, ws, report, status, killed, hold, verdict, checkResults, checked, spawned, sent, written, dropped };
+  return { store, tasks, settings, workspaces, ws, report, status, killed, hold, verdict, checkResults, checked, spawned, sent, written, dropped, writePlan, sandboxFiles, faults };
 }
 
 /** Starts a task and waits until its agent is spawned. */
@@ -642,9 +673,9 @@ describe('TaskService: images', () => {
     expect(() => e.tasks.addAttachment({ taskId: task.id, name: 'x.png', content: Buffer.from('<svg/>').toString('base64') })).toThrow();
     const big = Buffer.concat([PNG, Buffer.alloc(10 * 1024 * 1024)]).toString('base64');
     expect(() => e.tasks.addAttachment({ taskId: task.id, name: 'x.png', content: big })).toThrow();
-    for (let i = 0; i < 10; i++) e.tasks.addAttachment({ taskId: task.id, name: 'x.png', content: PNG.toString('base64') });
+    for (let i = 0; i < MAX_ATTACHMENTS; i++) e.tasks.addAttachment({ taskId: task.id, name: 'x.png', content: PNG.toString('base64') });
     expect(() => e.tasks.addAttachment({ taskId: task.id, name: 'x.png', content: PNG.toString('base64') })).toThrow();
-    expect(e.store.task(task.id)!.attachments).toHaveLength(10);
+    expect(e.store.task(task.id)!.attachments).toHaveLength(MAX_ATTACHMENTS);
   });
 
   it('removes the files with the image, the task and the workspace', () => {
@@ -683,5 +714,314 @@ describe('TaskService: images', () => {
     expect(attachmentName('../../etc/passwd', 'image/png', [])).toBe('passwd.png');
     expect(attachmentName('Übersicht – Entwurf.jpeg', 'image/jpeg', [])).toBe('Ubersicht-Entwurf.jpg');
     expect(attachmentName('...', 'image/gif', ['image.gif'])).toBe('image-2.gif');
+  });
+
+  it('takes SVG, HTML and Markdown by name if they are text, raster images by content', () => {
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
+    expect(detectAttachmentType(svg, 'wireframe.SVG')).toBe('image/svg+xml');
+    expect(detectAttachmentType(Buffer.from('<!doctype html><p>Login</p>'), 'login.htm')).toBe('text/html');
+    expect(detectAttachmentType(Buffer.from('# Design\n```mermaid\ngraph TD\n```'), 'design.md')).toBe('text/markdown');
+    expect(detectAttachmentType(Buffer.from([0x23, 0xff, 0xfe, 0x00]), 'design.md')).toBeUndefined();
+    expect(detectAttachmentType(PNG, 'design.md')).toBe('image/png');
+    expect(detectAttachmentType(svg, 'wireframe.png')).toBeUndefined();
+    expect(detectAttachmentType(svg, 'notes.txt')).toBeUndefined();
+    expect(detectAttachmentType(svg, 'x.constructor')).toBeUndefined();
+
+    const e = engine();
+    const task = e.tasks.create({ workspaceId: e.ws.id, title: 'Fix the header' });
+    const added = e.tasks.addAttachment({ taskId: task.id, name: 'Header.svg', content: svg.toString('base64') });
+    expect(added.attachments[0]).toMatchObject({ name: 'Header.svg', type: 'image/svg+xml' });
+  });
+});
+
+describe('TaskService: planning in the backlog', () => {
+  /** A backlog task with a live planning agent. */
+  async function planning(e: ReturnType<typeof engine>, params: { model?: string } = {}, limits: { contextWindow?: number } = {}) {
+    const task = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode', description: 'Users want a dark theme', ...params });
+    e.tasks.plan({ taskId: task.id, ...limits });
+    await vi.waitFor(() => expect(e.store.task(task.id)?.planAgentId).toBeDefined());
+    return e.store.task(task.id)!;
+  }
+
+  it('starts a planner without a GitHub token, and the task stays an untouched backlog task', async () => {
+    const e = engine();
+    const task = await planning(e, { model: 'opus' }, { contextWindow: 200_000 });
+    const dir = `/workspace/.cocoon/plan/${task.id}`;
+    expect(task).toMatchObject({ status: 'backlog', runs: [], noteKey: undefined });
+    expect(task.agentId).toBeUndefined();
+    expect(e.spawned).toHaveLength(1);
+    const [planner] = e.spawned;
+    expect(planner).toMatchObject({ id: task.planAgentId, kind: 'claude-code', model: 'opus', contextWindow: 200_000, env: { GITHUB_TOKEN: '', GH_TOKEN: '', COCOON_PLAN_DIR: dir } });
+    expect(planner!.prompt).toContain('Users want a dark theme');
+    expect(planner!.prompt).toContain(`${dir}/plan.json`);
+    expect(planner!.args).toEqual(['--settings', JSON.stringify({ permissions: { allow: [`Edit(/${dir}/**)`, `Write(/${dir}/**)`] } })]);
+
+    // The branch name still follows the title: planning is not a run.
+    e.tasks.update({ taskId: task.id, title: 'Add a dark theme' });
+    expect(e.store.task(task.id)?.branch).toMatch(/-add-a-dark-theme$/);
+    // A second click while the planner lives changes nothing.
+    e.tasks.plan({ taskId: task.id });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(e.spawned).toHaveLength(1);
+  });
+
+  it('reads the plan after every turn and on exit, keeping the last readable one', async () => {
+    const e = engine();
+    const task = await planning(e);
+    const planner = task.planAgentId!;
+    e.report(planner, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.status).toBe('missing'));
+
+    e.writePlan('```json\n{"summary":"Toggle in the header","plan":"## Goal\\nDark mode"}\n```');
+    e.report(planner, 'working');
+    e.report(planner, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan).toMatchObject({ status: 'ok', summary: 'Toggle in the header', plan: '## Goal\nDark mode' }));
+
+    e.writePlan('{"summary": "half writ');
+    e.report(planner, 'working');
+    e.report(planner, 'done');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode');
+    // A file cut off at the read limit or not text keeps the previous plan too, and a question (blocked) reads nothing.
+    for (const read of [{ truncated: true }, { encoding: 'base64' }]) {
+      e.writePlan('{"plan":"## Goal\\nSomething else"}', read);
+      e.report(planner, 'working');
+      e.report(planner, 'done');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode');
+    }
+    e.writePlan('{"plan":"## Goal\\nSomething else"}');
+    e.report(planner, 'blocked');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode');
+
+    e.writePlan('{"plan":"## Goal\\nDark mode, also for emails"}');
+    e.report(planner, 'exited', 0);
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode, also for emails'));
+    // Nothing of the task lifecycle moved, and the exited planner stays linked for its transcript.
+    expect(e.store.task(task.id)).toMatchObject({ status: 'backlog', runs: [], planAgentId: planner });
+    expect(e.spawned).toHaveLength(1);
+
+    const applied = await e.tasks.applyPlan(task.id);
+    expect(applied.description).toBe('## Goal\nDark mode, also for emails');
+    expect(applied.plan).toBeUndefined();
+    await expect(e.tasks.applyPlan(task.id)).rejects.toThrow(/no plan|keinen Plan/);
+  });
+
+  it('does not offer an applied plan again, and a new session drops the old proposal', async () => {
+    const e = engine();
+    const task = await planning(e);
+    const planner = task.planAgentId!;
+    e.writePlan('{"plan":"## Goal\\nDark mode"}');
+    e.report(planner, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode'));
+    await e.tasks.applyPlan(task.id);
+    // Ending the planning reads the same plan.json again.
+    e.report(planner, 'exited', 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(e.store.task(task.id)?.plan).toBeUndefined();
+
+    e.writePlan('{"plan":"## Goal\\nDark mode, also for emails"}');
+    e.report(planner, 'exited', 0);
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode, also for emails'));
+    e.tasks.plan({ taskId: task.id });
+    await vi.waitFor(() => expect(e.store.task(task.id)?.planAgentId).not.toBe(planner));
+    expect(e.store.task(task.id)?.plan).toBeUndefined();
+  });
+
+  it('attaches the design files on apply, replacing only those of an earlier apply', async () => {
+    const e = engine();
+    const task = await planning(e);
+    const dir = `/workspace/.cocoon/plan/${task.id}`;
+    const design = (name: string, file: { content: string; encoding?: 'utf8' | 'base64'; truncated?: boolean; type?: string }) => e.sandboxFiles.set(`${dir}/${name}`, file);
+    design('login.html', { content: '<!doctype html><button>Sign in</button>' });
+    design('design.md', { content: '# Design' });
+    design('flow.svg', { content: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+    design('screen.png', { content: PNG.toString('base64'), encoding: 'base64' });
+    // Skipped: no design type, not a regular file, cut off at the read limit, not text.
+    design('notes.txt', { content: 'todo' });
+    design('old.html', { content: '<p>', type: 'symlink' });
+    design('huge.svg', { content: '<svg', truncated: true });
+    design('binary.md', { content: Buffer.from([0x23, 0xff, 0x00]).toString('base64'), encoding: 'base64' });
+    // The user's own screenshot has the name of a design: it stays, the design gets another name.
+    const upload = e.tasks.addAttachment({ taskId: task.id, name: 'screen.png', content: PNG.toString('base64') }).attachments[0]!;
+    const apply = async (plan: string) => {
+      e.writePlan(JSON.stringify({ plan }));
+      e.report(task.planAgentId!, 'done');
+      await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe(plan));
+      return e.tasks.applyPlan(task.id);
+    };
+
+    const first = await apply('## Goal\nSign in');
+    expect(first.description).toBe('## Goal\nSign in');
+    expect(first.plan).toBeUndefined();
+    expect(first.attachments.map((a) => [a.name, a.type, a.fromPlan])).toEqual([
+      ['screen.png', 'image/png', undefined],
+      ['design.md', 'text/markdown', true],
+      ['flow.svg', 'image/svg+xml', true],
+      ['login.html', 'text/html', true],
+      ['screen-2.png', 'image/png', true],
+    ]);
+    const login = first.attachments.find((a) => a.name === 'login.html')!;
+    expect(e.tasks.attachment(task.id, login.id).content).toBe(Buffer.from('<!doctype html><button>Sign in</button>').toString('base64'));
+
+    // The second apply replaces the designs by name (and deletes their old files), the upload stays.
+    design('login.html', { content: '<!doctype html><button>Log in</button>' });
+    const second = await apply('## Goal\nLog in');
+    expect(second.attachments.map((a) => a.name)).toEqual(['screen.png', 'design.md', 'flow.svg', 'login.html', 'screen-2.png']);
+    expect(second.attachments[0]!.id).toBe(upload.id);
+    expect(e.store.attachment(task.id, login.id)).toBeUndefined();
+    const relogin = second.attachments.find((a) => a.name === 'login.html')!;
+    expect(Buffer.from(e.tasks.attachment(task.id, relogin.id).content, 'base64').toString()).toContain('Log in');
+
+    // More files than a task can carry: nothing changes.
+    for (let i = 0; i < MAX_ATTACHMENTS; i++) design(`extra-${i}.svg`, { content: '<svg/>' });
+    e.writePlan(JSON.stringify({ plan: '## Goal\nToo much' }));
+    e.report(task.planAgentId!, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nToo much'));
+    await expect(e.tasks.applyPlan(task.id)).rejects.toThrow(/20/);
+    expect(e.store.task(task.id)).toMatchObject({ description: '## Goal\nLog in', plan: { plan: '## Goal\nToo much' } });
+    expect(e.store.task(task.id)?.attachments).toEqual(second.attachments);
+  });
+
+  it('refuses an apply that would carry too many files with the uploads, and changes nothing', async () => {
+    const e = engine();
+    const task = await planning(e);
+    for (const name of ['a.png', 'b.png']) e.tasks.addAttachment({ taskId: task.id, name, content: PNG.toString('base64') });
+    // 19 designs fit the folder limit, but not next to the two uploads.
+    for (let i = 0; i < MAX_ATTACHMENTS - 1; i++) e.sandboxFiles.set(`/workspace/.cocoon/plan/${task.id}/s${i}.svg`, { content: '<svg/>' });
+    e.writePlan('{"plan":"## Goal\\nDark mode"}');
+    e.report(task.planAgentId!, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode'));
+    const before = structuredClone(e.store.task(task.id));
+    await expect(e.tasks.applyPlan(task.id)).rejects.toThrow(/20/);
+    expect(e.store.task(task.id)).toEqual(before);
+  });
+
+  it('refuses an apply outside the backlog or while the designs cannot be listed; a missing folder applies the plan alone', async () => {
+    const e = engine();
+    const task = await planning(e);
+    e.writePlan('{"plan":"## Goal\\nDark mode"}');
+    e.report(task.planAgentId!, 'done');
+    await vi.waitFor(() => expect(e.store.task(task.id)?.plan?.plan).toBe('## Goal\nDark mode'));
+    const before = structuredClone(e.store.task(task.id));
+
+    e.faults.list = e.faults.sh = new Error('the sandbox is not running');
+    await expect(e.tasks.applyPlan(task.id)).rejects.toThrow('the sandbox is not running');
+    expect(e.store.task(task.id)).toEqual(before);
+    delete e.faults.sh;
+    expect((await e.tasks.applyPlan(task.id)).description).toBe('## Goal\nDark mode');
+
+    // Started with an open proposal: its agent already has the old description and files.
+    const started = await planning(e);
+    e.writePlan('{"plan":"## Goal\\nLight mode"}');
+    e.report(started.planAgentId!, 'done');
+    await vi.waitFor(() => expect(e.store.task(started.id)?.plan?.plan).toBe('## Goal\nLight mode'));
+    e.tasks.start(started.id);
+    await expect(e.tasks.applyPlan(started.id)).rejects.toThrow(/backlog/i);
+    expect(e.store.task(started.id)?.description).toBe('Users want a dark theme');
+  });
+
+  it('does not restart a planner that is still starting, and a cut-short start leaves no note', async () => {
+    const e = engine();
+    const release = e.hold('spawn');
+    const task = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode' });
+    e.tasks.plan({ taskId: task.id });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    e.tasks.plan({ taskId: task.id });
+    release();
+    await vi.waitFor(() => expect(e.store.task(task.id)?.planAgentId).toBe('ag_1'));
+    expect(e.spawned).toHaveLength(1);
+    expect(e.killed).toEqual([]);
+
+    const closed = engine();
+    const held = closed.hold('spawn');
+    const other = closed.tasks.create({ workspaceId: closed.ws.id, title: 'Add dark mode' });
+    closed.tasks.plan({ taskId: other.id });
+    expect(closed.store.task(other.id)?.noteKey).toBe('note.planStarting');
+    closed.tasks.update({ taskId: other.id, status: 'done' });
+    held();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(closed.spawned).toHaveLength(0);
+    expect(closed.store.task(other.id)).toMatchObject({ status: 'done', noteKey: undefined });
+  });
+
+  it('follows a switched planner', async () => {
+    const e = engine();
+    const task = await planning(e);
+    e.tasks.adoptAgent(task.planAgentId!, { id: 'ag_next', sandboxId: 'sb_1', kind: 'codex', status: 'working' } as Agent);
+    expect(e.store.task(task.id)).toMatchObject({ status: 'backlog', runs: [], planAgentId: 'ag_next' });
+    expect(e.store.task(task.id)?.agentId).toBeUndefined();
+  });
+
+  it('ends the planning when the task is started, moved or deleted', async () => {
+    const started = engine();
+    const a = await planning(started);
+    started.tasks.start(a.id);
+    expect(started.killed).toEqual([a.planAgentId]);
+    await vi.waitFor(() => expect(started.store.task(a.id)?.agentId).toBeDefined());
+    expect(started.status(a.id)).toBe('running');
+    expect(started.store.task(a.id)?.planAgentId).toBeUndefined();
+    expect(started.store.task(a.id)?.runs).toHaveLength(1);
+
+    const queued = engine();
+    const b = await planning(queued);
+    queued.tasks.update({ taskId: b.id, status: 'queued' });
+    expect(queued.killed).toEqual([b.planAgentId]);
+    expect(queued.store.task(b.id)?.planAgentId).toBeUndefined();
+
+    const deleted = engine();
+    const c = await planning(deleted);
+    await deleted.tasks.delete(c.id);
+    expect(deleted.killed).toEqual([c.planAgentId]);
+  });
+
+  it('shares one sandbox with a start that comes while the planner is starting', async () => {
+    const e = engine();
+    const creating = e.hold('create');
+    const task = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode' });
+    e.tasks.plan({ taskId: task.id });
+    // The planner's sandbox is being created when the start comes.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    e.tasks.start(task.id);
+    creating();
+    await vi.waitFor(() => expect(e.store.task(task.id)?.agentId).toBeDefined());
+    expect(e.store.sandboxes()).toHaveLength(1);
+    expect(e.status(task.id)).toBe('running');
+    expect(e.store.task(task.id)?.planAgentId).toBeUndefined();
+
+    // The planner was already spawned when the start came: it is stopped instead of planning a running task.
+    const late = engine();
+    const release = late.hold('spawn');
+    const other = late.tasks.create({ workspaceId: late.ws.id, title: 'Add dark mode' });
+    late.tasks.plan({ taskId: other.id });
+    // Let the planner's start reach the (held) spawn.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    late.tasks.start(other.id);
+    release();
+    await vi.waitFor(() => expect(late.store.task(other.id)?.agentId).toBe('ag_2'));
+    expect(late.killed).toEqual(['ag_1']);
+    expect(late.store.sandboxes()).toHaveLength(1);
+    expect(late.store.task(other.id)?.planAgentId).toBeUndefined();
+  });
+
+  it('plans only backlog tasks and only with agents that can talk', async () => {
+    const e = engine();
+    // The first stage of the task's workflow plans.
+    e.settings.update({ workflows: { build: { label: 'Build', stages: [{ name: 'Build', agentKind: 'codex', prompt: '{{task}}', approval: false }] } } });
+    const coded = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode', workflowId: 'build' });
+    e.tasks.plan({ taskId: coded.id });
+    await vi.waitFor(() => expect(e.spawned.at(-1)).toMatchObject({ kind: 'codex' }));
+    const task = await running(e);
+    expect(() => e.tasks.plan({ taskId: task.id })).toThrow(/backlog/i);
+    const other = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode' });
+    expect(() => e.tasks.plan({ taskId: other.id, agentKind: 'shell' })).toThrow(/shell/);
+    expect(() => e.tasks.plan({ taskId: other.id, agentKind: 'nope' })).toThrow(/nope/);
+    // A removed workflow falls back to the workspace's default agent type.
+    e.settings.update({ workflows: { build: { label: 'Build', stages: [{ name: 'Build', agentKind: 'codex', prompt: '{{task}}', approval: false }] } } });
+    const flow = e.tasks.create({ workspaceId: e.ws.id, title: 'Add dark mode', workflowId: 'build' });
+    e.settings.update({ workflows: {} });
+    e.tasks.plan({ taskId: flow.id });
+    await vi.waitFor(() => expect(e.spawned.at(-1)).toMatchObject({ kind: 'claude-code', env: { COCOON_PLAN_DIR: `/workspace/.cocoon/plan/${flow.id}` } }));
   });
 });

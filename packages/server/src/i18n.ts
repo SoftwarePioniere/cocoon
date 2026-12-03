@@ -346,9 +346,12 @@ export const messages = {
   'provider.missingKey': { de: 'Kein API-Key hinterlegt ({secret})', en: 'No API key stored ({secret})' },
 
   // tasks & workspaces
-  'error.attachmentTooMany': { de: 'Eine Aufgabe kann höchstens {max} Bilder haben', en: 'A task can have at most {max} images' },
-  'error.attachmentTooLarge': { de: 'Das Bild ist größer als {mb} MB', en: 'The image is larger than {mb} MB' },
-  'error.attachmentNotImage': { de: 'Die Datei ist kein Bild (PNG, JPEG, GIF oder WebP)', en: 'The file is not an image (PNG, JPEG, GIF or WebP)' },
+  'error.attachmentTooMany': { de: 'Eine Aufgabe kann höchstens {max} Dateien haben', en: 'A task can have at most {max} files' },
+  'error.attachmentTooLarge': { de: 'Die Datei ist größer als {mb} MB', en: 'The file is larger than {mb} MB' },
+  'error.attachmentNotImage': {
+    de: 'Dateityp wird nicht unterstützt (PNG, JPEG, GIF, WebP, SVG, HTML oder Markdown, Text als UTF-8)',
+    en: 'Unsupported file type (PNG, JPEG, GIF, WebP, SVG, HTML or Markdown, text as UTF-8)',
+  },
   'error.taskBusy': { de: 'Die Aufgabe „{title}“ wird gerade abgeschlossen', en: 'Task "{title}" is being finished right now' },
   'error.taskDependencyCycle': { de: 'Die Abhängigkeiten würden einen Kreis bilden: die Aufgaben würden gegenseitig aufeinander warten', en: 'These dependencies would form a cycle: the tasks would wait for each other forever' },
   'error.cronNeverFires': { de: 'Der Zeitplan „{cron}“ löst nie aus (zum Beispiel 31. Februar)', en: 'The schedule "{cron}" never fires (for example February 31)' },
@@ -361,6 +364,11 @@ export const messages = {
     en: 'The task "{title}" was already started: it is closed through "Review" (failed: "Finished after all" first, then "Approve"), so that review and publishing are not skipped.',
   },
   'error.taskUseStart': { de: 'Zum Starten bitte „Starten“ verwenden', en: 'Use "Start" to run a task' },
+  'error.taskNotBacklog': { de: 'Nur Aufgaben im Backlog können geplant werden („{title}“ ist es nicht)', en: 'Only backlog tasks can be planned ("{title}" is not in the backlog)' },
+  'error.planShellAgent': { de: '„{kind}“ führt Befehle aus und kann nicht planen: wähle einen Coding-Agenten', en: '"{kind}" runs commands and cannot plan: choose a coding agent' },
+  'error.taskNoPlan': { de: 'Die Aufgabe „{title}“ hat keinen Planvorschlag', en: 'Task "{title}" has no plan to apply' },
+  'note.planStarting': { de: 'Planungsagent wird gestartet …', en: 'Starting the planning agent …' },
+  'note.planFailed': { de: 'Planungsagent konnte nicht starten: {error}', en: 'The planning agent could not start: {error}' },
   'error.unknownWorkflow': { de: 'Unbekannter Ablauf „{id}“', en: 'Unknown workflow "{id}"' },
   'error.unknownDependency': { de: 'Abhängigkeit {id} gehört nicht zu diesem Workspace', en: 'Dependency {id} does not belong to this workspace' },
   'note.preparingSandbox': { de: 'Sandbox wird vorbereitet …', en: 'Preparing sandbox …' },

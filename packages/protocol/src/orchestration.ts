@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { GITHUB_TOKEN_NAME, NetworkMode, RepoSource } from './models.ts';
+import { GITHUB_TOKEN_NAME, NetworkMode, RepoSource, type FileEntry } from './models.ts';
 
 /** Short workspace key for task handles and branch names, e.g. "FD" → task FD-12, branch FD-12-add-apple-pay. */
 export const WORKSPACE_KEY = /^[A-Z][A-Z0-9]{1,5}$/;
@@ -36,6 +36,22 @@ Changed files: {{diff}}
 Show all changes with \`git diff cocoon-baseline\` (with several repositories, run it in each repository folder).
 
 Check correctness, edge cases, tests, security and readability. Run the tests if there are any. Fix small problems directly, but do not rewrite the solution. Do not ask questions – decide yourself.`;
+
+/** What the planning agent of a backlog task is told (task.plan; {{…}} placeholders like in workflow prompts). */
+export const DEFAULT_PLAN_PROMPT = `You plan task {{task.key}} together with the user before an agent implements it. This is a conversation: the user reads what you write and answers you.
+
+Task:
+{{task}}
+
+Read the project first (README, the code and the tests the task touches). Then discuss the task with the user: ask about everything that is unclear or could be done in several ways, a few questions at a time, and wait for the answers. Suggest what you would do and why.
+
+Work out a concrete plan that an agent can implement without this conversation:
+- Goal
+- Acceptance criteria (a checklist)
+- Implementation steps (with the files to change)
+- Risks and open questions
+
+The plan replaces the task description when the user applies it, so keep every requirement of the original task in it.`;
 
 /** A workspace groups sandboxes, agents and tasks (e.g. one per project or customer). */
 export const Workspace = z.object({
@@ -144,15 +160,44 @@ export const TaskReport = z.object({
 });
 export type TaskReport = z.infer<typeof TaskReport>;
 
-/** Image types a task can carry (what the agent CLIs can look at). */
-export const ATTACHMENT_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' } as const;
-export const AttachmentType = z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-export type AttachmentType = z.infer<typeof AttachmentType>;
-/** Per image and per task. */
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-export const MAX_ATTACHMENTS = 10;
+/** Plan file of a backlog task's planning agent (see planInstructions). */
+export const TaskPlan = z.object({
+  /** ok: a readable plan; missing: no readable plan file (yet). */
+  status: z.enum(['ok', 'missing']),
+  summary: z.string().optional(),
+  /** The plan (Markdown); task.apply_plan makes it the task description. */
+  plan: z.string().optional(),
+  at: z.string(),
+});
+export type TaskPlan = z.infer<typeof TaskPlan>;
 
-/** An image attached to a task (screenshot, mockup, …). The file itself is kept by the server and copied into the sandbox when an agent starts. */
+/** File types a task can carry (what the agent CLIs can read): images, UI mockups (HTML) and technical designs (Markdown). */
+export const ATTACHMENT_TYPES = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'text/html': 'html',
+  'text/markdown': 'md',
+} as const;
+export const AttachmentType = z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'text/html', 'text/markdown']);
+export type AttachmentType = z.infer<typeof AttachmentType>;
+/** Per file and per task. */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENTS = 20;
+
+const TYPES_BY_EXTENSION = new Map<string, AttachmentType>([
+  ...Object.entries(ATTACHMENT_TYPES).map(([type, ext]) => [ext, type as AttachmentType] as const),
+  ['jpeg', 'image/jpeg'],
+  ['htm', 'text/html'],
+]);
+/** The type a file name stands for; the server checks the content (raster images by their bytes, text must be UTF-8). */
+export const attachmentTypeOf = (name: string): AttachmentType | undefined => TYPES_BY_EXTENSION.get(/\.(\w+)$/.exec(name)?.[1]?.toLowerCase() ?? '');
+/** A design in the planning folder that task.apply_plan takes (the UI shows the same ones): a file of a known type, at most 10 MB. */
+export const isDesignFile = (e: FileEntry): boolean => e.type === 'file' && e.size <= MAX_ATTACHMENT_BYTES && !!attachmentTypeOf(e.name);
+
+/** A file attached to a task (screenshot, mockup, design, …). The file itself is kept by the server and copied into the sandbox when an agent starts. */
 export const TaskAttachment = z.object({
   id: z.string(),
   /** File name the agent sees (made unique within the task). */
@@ -160,6 +205,8 @@ export const TaskAttachment = z.object({
   type: AttachmentType,
   size: z.number().int().min(0),
   createdAt: z.string(),
+  /** Taken over from the planning agent's folder (task.apply_plan); the next apply replaces it by name, user uploads never. */
+  fromPlan: z.boolean().optional(),
 });
 export type TaskAttachment = z.infer<typeof TaskAttachment>;
 
@@ -174,7 +221,7 @@ export const Task = z.object({
   branch: z.string().optional(),
   title: z.string().min(1).max(200),
   description: z.string().default(''),
-  /** Images that go to the agent with the task. */
+  /** Files (images, mockups, designs) that go to the agent with the task. */
   attachments: z.array(TaskAttachment).default([]),
   status: TaskStatus,
   priority: TaskPriority.default('normal'),
@@ -215,6 +262,10 @@ export const Task = z.object({
   scheduleId: z.string().optional(),
   /** Report the agent of a scheduled run left behind. */
   report: TaskReport.optional(),
+  /** Agent planning the backlog task with you (task.plan). Not a run: the task does not follow it. */
+  planAgentId: z.string().optional(),
+  /** Latest plan of that agent, a proposal until task.apply_plan makes it the description. */
+  plan: TaskPlan.optional(),
   /** Human-readable progress or error note (rendered in the client's language). */
   note: z.string().optional(),
   /** Message key + parameters behind `note`. */

@@ -711,10 +711,42 @@ where untrusted code runs, use a fine-grained token limited to the needed reposi
 `{{diff}}` (changed files) and `{{feedback}}` (review feedback). Stages with `approval` pause in `review` until you approve.
 Built-in: **Plan → Build → Review** (approve the plan before implementation) and **Build → Review**.
 
-**Images** (screenshots, mockups): add up to 10 PNG, JPEG, GIF or WebP files (10 MB each) to a task in the task dialog
-(button, drag and drop, or paste into the description) or with `task.add_attachment`. When an agent of the task starts
-(every stage and the review agents, not shell agents), CoCoon copies them into the sandbox under
-`.cocoon/attachments/<task id>/` (kept out of git) and lists their paths at the end of the prompt.
+**Files** (screenshots, mockups, designs): a task carries up to 20 files of 10 MB each. Add PNG, JPEG, GIF, WebP or SVG images in
+the task dialog (button, drag and drop, or paste into the description); `task.add_attachment` also takes UI mockups (`.html`) and
+technical designs (`.md`), and *Apply* of a planning agent attaches its designs (below). Raster images are recognized by their
+content, SVG, HTML and Markdown by the name (UTF-8 text only). When an agent of the task starts (every stage and the review
+agents, not shell agents), CoCoon copies them into the sandbox under `.cocoon/attachments/<task id>/` (kept out of git) and lists
+their paths at the end of the prompt. The UI shows images as images and mockups and Markdown in a sandboxed frame (see below).
+
+**Planning in the backlog** (*Plan with agent* in the task drawer, `task.plan`, `cocoon task plan`). Before a task is queued,
+an agent can work out the plan with you. It starts in the task's sandbox (in per-task workspaces it is created now and reused by
+the first stage later) with the agent type, model and providers you choose (default: the task's agent, else the first stage of its
+workflow, else the workspace default; shell agents cannot plan). Agent type settings, credentials, API providers and skills apply
+as for any agent, but `GITHUB_TOKEN` / `GH_TOKEN` are removed.
+- The agent reads the project, asks you questions and keeps its plan (goal, acceptance criteria, steps, risks) as
+  `{"summary", "plan"}` (Markdown) in `<workspace>/.cocoon/plan/<task>/plan.json`, excluded from git. It is told not to change the
+  repositories. Claude Code may write the plan folder without asking; any other file it wants to write, it asks you in its terminal.
+- Answer it in the message box under its terminal (`agent.send_input`) or in the terminal itself. After every turn and when it
+  exits, CoCoon reads the plan file into `task.plan` (an unreadable file keeps the previous plan), shown next to the chat. Only
+  Claude Code reports every turn by itself; for other agents, text typed into the terminal is not seen as a new turn, so their plan
+  may update late. The message box always counts as a new turn.
+- **Designs**: next to `plan.json` the agent can write one self-contained clickable mockup per screen (`<screen>.html`, CSS and
+  JavaScript inline, no external URLs), wireframes and diagrams (`<name>.svg`, PNG/JPEG/GIF/WebP are picked up too) and a technical
+  design (`design.md`, diagrams as ` ```mermaid ` blocks). The drawer widens while planning and shows them live from the folder in
+  tabs next to the chat (*Plan* plus one tab per file, *Open large* for a big view); they are listed again after every turn.
+  Images are shown as `<img>`; mockups, `design.md` and the plan run in an `<iframe sandbox="allow-scripts">` without
+  `allow-same-origin` (no access to CoCoon or its token) whose CSP allows no network requests (Markdown with diagrams only loads
+  CoCoon's bundled mermaid script). Markdown is rendered with raw HTML escaped, only that script may run there, and its links open
+  nothing (the frame may not open windows); Markdown over 1 MB is shown as plain text. Mockups are agent code: they can still load
+  another page into their frame and send data along (like a port preview), so open mockups of untrusted tasks with care.
+- *Apply* (`task.apply_plan`) makes the plan the task description, so every stage gets it through `{{task}}`, and attaches the
+  design files (top-level files of the types above, read when you apply, so the sandbox must still exist). They replace the files
+  of an earlier apply with the same name; your own uploads are never replaced (a design with the same name gets another one).
+  Only backlog tasks can apply. More than 20 files in total, or a sandbox whose folder cannot be read, refuse the apply and change
+  nothing.
+- The planner is the task's `planAgentId`, not a run: the task stays in the backlog, its branch name still follows the title and
+  `{{previous.output}}` is not affected. Starting, queueing, moving or deleting the task stops the planner; *End planning* stops it
+  and keeps its transcript and plan.
 
 **Iteration loop** (per workflow stage, *Settings → Workflows → Repeat until a requirement is met*). A stage can repeat until a
 **requirement** holds, for example "all tests pass":
@@ -964,6 +996,8 @@ pnpm cocoon task create <workspace-id> "Add dark mode" -d "Details for the agent
 pnpm cocoon task ls [--workspace <id>]
 pnpm cocoon task start | approve | finished | stop | rm <task-id>
 pnpm cocoon task reject <task-id> "Please also add tests"
+pnpm cocoon task plan <task-id> [--agent codex] [--model …]   # plan a backlog task with an agent; answer it with `agent send <planAgentId>`
+pnpm cocoon task apply-plan <task-id>                          # make its plan the task description and attach its designs
 pnpm cocoon schedule create <workspace-id> "Nightly checks" "0 3 * * *" --template checks --tz Europe/Berlin
 pnpm cocoon schedule create <workspace-id> "Weekly updates" "0 4 * * 1" --template dependencies [--agent codex] [--always] [--no-auto-close]
 pnpm cocoon schedule ls [--workspace <id>]
@@ -1017,7 +1051,7 @@ claude mcp add --transport http cocoon http://127.0.0.1:7420/mcp --header "Autho
 
 Tools: `system_info`, `sandbox_create/list/get/update/start/stop/delete/exec/diff/apply_patch`, `files_list/read/write/mkdir/delete`,
 `git_status/commit/push/create_pr`, `agent_spawn/list/get/send_input/send_keys/read/wait/kill`,
-`workspace_list/get/create/update/delete`, `task_list/get/create/update/delete/start/approve/reject/stop` – so a lead agent can
+`workspace_list/get/create/update/delete`, `task_list/get/create/update/delete/start/approve/reject/stop/plan` – so a lead agent can
 plan work as tasks, let sub-agents run them and review the results. `services_list/connections/attach/detach/reset` let agents use the
 [shared services](#shared-services-databases--mocks) (attaching a custom container with scope *sandbox* starts the sandbox's own container).
 Admin methods (settings, secrets, tokens, images) are intentionally not available via MCP.

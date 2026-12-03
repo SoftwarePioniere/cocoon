@@ -1,6 +1,7 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { GIT_CREDENTIAL_HELPER_SCRIPT } from './sandbox/git-auth.ts';
-import { ATTACHMENT_TYPES, DEFAULT_REVIEW_PROMPT, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, localize, parseReport, reportInstructions, type Agent, type Language, type MethodParams, type ReviewResult, type Settings, type StageLoop, type Task, type TaskAttachment, type TaskStatus, type WorkflowStage, type Workspace } from '@cocoon/protocol';
+import { ATTACHMENT_TYPES, attachmentTypeOf, DEFAULT_PLAN_PROMPT, DEFAULT_REVIEW_PROMPT, isDesignFile, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, localize, parsePlan, parseReport, planInstructions, profileAdapter, reportInstructions, type Agent, type AttachmentType, type Language, type MethodParams, type ReviewResult, type Settings, type StageLoop, type Task, type TaskAttachment, type TaskStatus, type WorkflowStage, type Workspace } from '@cocoon/protocol';
 import type { AgentManager } from './agents/manager.ts';
 import { CocoonError, notFound } from './errors.ts';
 import type { EventBus } from './events.ts';
@@ -171,15 +172,15 @@ export class TaskService {
     return localizeTask(task, currentLanguage());
   }
 
-  /** Attaches an image; agents started afterwards get it (see renderPrompt). */
+  /** Attaches a file (image, mockup, design); agents started afterwards get it (see renderPrompt). */
   addAttachment({ taskId, name, content }: MethodParams<'task.add_attachment'>): Task {
     const task = this.stored(taskId);
     const attachments = task.attachments ?? [];
     if (attachments.length >= MAX_ATTACHMENTS) throw new CocoonError('bad_request', t('error.attachmentTooMany', { max: MAX_ATTACHMENTS }));
     const bytes = Buffer.from(content, 'base64');
     if (bytes.length > MAX_ATTACHMENT_BYTES) throw new CocoonError('bad_request', t('error.attachmentTooLarge', { mb: MAX_ATTACHMENT_BYTES / 1024 / 1024 }));
-    // The type comes from the content: a file name (and with it the type a browser reports) can be wrong.
-    const type = detectImageType(bytes);
+    // Raster images by their content: a file name (and with it the type a browser reports) can be wrong.
+    const type = detectAttachmentType(bytes, name);
     if (!type) throw new CocoonError('bad_request', t('error.attachmentNotImage'));
     const attachment: TaskAttachment = {
       id: newId('at'),
@@ -622,6 +623,13 @@ export class TaskService {
 
   /** An agent was replaced (agent.switch): a running task follows the new agent. */
   adoptAgent(previousAgentId: string, next: Agent): void {
+    // A switched planner keeps planning the task.
+    const planning = this.store.tasks().find((candidate) => candidate.planAgentId === previousAgentId);
+    if (planning) {
+      planning.planAgentId = next.id;
+      this.save(planning);
+      return;
+    }
     const task = this.store.tasks().find((candidate) => candidate.agentId === previousAgentId && candidate.status === 'running');
     if (!task) {
       // A failed task continues with the agent that takes over its work.
@@ -645,11 +653,178 @@ export class TaskService {
     for (const task of this.records(workspaceId)) this.stopAgent(task);
   }
 
+  // ── planning ───────────────────────────────────────────────────────────────
+
+  /**
+   * Starts an agent that plans a backlog task with you, in the task's sandbox. It is the task's planAgentId, never its
+   * agentId or a run, so the lifecycle does not follow it and the branch name stays open. Its plan is read after every turn.
+   */
+  plan({ taskId, agentKind, model, providers, contextWindow, maxOutputTokens }: MethodParams<'task.plan'>): Task {
+    const task = this.record(taskId);
+    if (task.status !== 'backlog') throw new CocoonError('conflict', t('error.taskNotBacklog', { title: task.title }));
+    const planner = task.planAgentId ? this.store.agent(task.planAgentId) : undefined;
+    // A live planner, or one that is still starting, is not started again.
+    const starting = this.starting.has(task.id) && task.noteKey === 'note.planStarting';
+    if ((planner && planner.status !== 'exited') || starting) return localizeTask(task, currentLanguage());
+    const { agents, workflows } = this.settings.get();
+    // A removed workflow must not make planning fail: then the workspace's default agent type plans.
+    const kind = agentKind || task.agentKind || (task.workflowId && workflows[task.workflowId]?.stages[0]?.agentKind) || this.workspaces.get(task.workspaceId).defaultAgentKind;
+    const profile = agents[kind];
+    if (!profile) throw new CocoonError('bad_request', t('error.unknownAgentKind', { kind, available: Object.keys(agents).join(', ') }));
+    if (this.shellLike(kind)) throw new CocoonError('bad_request', t('error.planShellAgent', { kind }));
+    setNote(task, 'note.planStarting');
+    this.save(task);
+
+    // Joins the starts of launch(): a start while this one is in progress outdates it and waits for it (one sandbox, not two).
+    const generation = this.invalidate(task.id);
+    const outdated = () => this.generations.get(task.id) !== generation;
+    const earlier = this.starting.get(task.id);
+    const run = (async () => {
+      await earlier;
+      if (outdated()) return;
+      try {
+        const sandboxId = await this.ensureSandbox(task);
+        if (outdated()) return;
+        const workdir = this.store.sandbox(sandboxId)?.workdir ?? '/workspace';
+        const dir = planDir(workdir, task.id);
+        // Only the plan file goes: design files of earlier sessions stay.
+        await this.sandboxes.sh(sandboxId, FRESH_RESULT_FILE_SCRIPT, { FILE: `${dir}/plan.json`, WORKDIR: workdir });
+        if (outdated()) return;
+        const stage: WorkflowStage = { name: 'Plan', agentKind: kind, prompt: `${DEFAULT_PLAN_PROMPT}\n${planInstructions(dir)}`, approval: false };
+        const prompt = await this.renderPrompt(stage, task, sandboxId, undefined);
+        const agent = await this.agents.spawn({
+          sandboxId,
+          kind,
+          prompt,
+          providers: providers ?? task.providers,
+          model: (model ?? task.model) || undefined,
+          contextWindow,
+          maxOutputTokens,
+          // shortcut: allow rule not verified against the toolbox claude version, without it claude just asks
+          args: profileAdapter(profile) === 'claude-code' ? ['--settings', JSON.stringify({ permissions: { allow: [`Edit(/${dir}/**)`, `Write(/${dir}/**)`] } })] : undefined,
+          // Planning pushes nothing: no GitHub token, even if the agent type normally has it (the task may be an untrusted issue).
+          env: { GITHUB_TOKEN: '', GH_TOKEN: '', COCOON_PLAN_DIR: dir },
+        });
+        const current = this.store.task(task.id);
+        if (!current || current.status !== 'backlog' || outdated()) {
+          // Started, queued, deleted or planned again while starting.
+          this.stopping.add(agent.id);
+          await this.agents.kill(agent.id).catch(() => undefined);
+          return;
+        }
+        current.planAgentId = agent.id;
+        // A new session starts without the proposal of an earlier one (its plan.json was removed above).
+        delete current.plan;
+        clearNote(current);
+        this.save(current);
+      } catch (err) {
+        const current = this.store.task(task.id);
+        if (current?.status === 'backlog' && !outdated()) {
+          setNote(current, 'note.planFailed', { error: (err as Error).message });
+          this.save(current);
+        }
+      }
+    })();
+    this.starting.set(task.id, run);
+    void run.finally(() => {
+      if (this.starting.get(task.id) === run) this.starting.delete(task.id);
+    });
+    return localizeTask(task, currentLanguage());
+  }
+
+  /**
+   * Makes the plan of the planning agent the task description and attaches its design files. They replace the files of an
+   * earlier apply with the same name; user uploads are never replaced (a design gets another name instead).
+   */
+  async applyPlan(taskId: string): Promise<Task> {
+    // Only in the backlog: a started task's agent already has the old description and files (task.plan stays when it starts).
+    const planOf = (task: Task): string => {
+      if (task.status !== 'backlog') throw new CocoonError('conflict', t('error.taskNotBacklog', { title: task.title }));
+      if (!task.plan?.plan) throw new CocoonError('bad_request', t('error.taskNoPlan', { title: task.title }));
+      return task.plan.plan;
+    };
+    const before = this.record(taskId);
+    planOf(before);
+    const files = await this.planFiles(before);
+    // Checked again: the task may have been started, or its plan or attachments changed, while the files were read.
+    const task = this.record(taskId);
+    const plan = planOf(task);
+    const attachments = task.attachments ?? [];
+    const taken = attachments.filter((a) => !a.fromPlan).map((a) => a.name);
+    const createdAt = new Date().toISOString();
+    const designs = files.map(({ name, type, bytes }) => {
+      const attachment: TaskAttachment = { id: newId('at'), name: attachmentName(name, type, taken), type, size: bytes.length, createdAt, fromPlan: true };
+      taken.push(attachment.name);
+      return { attachment, bytes };
+    });
+    // shortcut: matched by the final name, so a design once renamed around a user upload (screen-2.png) stays when it later gets its own name; match the source name if that bites.
+    const replaced = attachments.filter((a) => a.fromPlan && designs.some((d) => d.attachment.name === a.name));
+    const next = [...attachments.filter((a) => !replaced.includes(a)), ...designs.map((d) => d.attachment)];
+    if (next.length > MAX_ATTACHMENTS) throw new CocoonError('bad_request', t('error.attachmentTooMany', { max: MAX_ATTACHMENTS }));
+    for (const { attachment, bytes } of designs) this.store.putAttachment(task.id, attachment.id, bytes);
+    task.attachments = next;
+    task.description = plan;
+    delete task.plan;
+    this.save(task);
+    // Saved first, like removeAttachment: a failure leaves an unused file behind, never an attachment without its file.
+    for (const attachment of replaced) this.store.deleteAttachment(task.id, attachment.id);
+    return localizeTask(task, currentLanguage());
+  }
+
+  /** The design files in the planning folder (isDesignFile, in the order files.list gives, like the UI); unreadable ones are left out. */
+  private async planFiles(task: Task): Promise<{ name: string; type: AttachmentType; bytes: Buffer }[]> {
+    const sandbox = task.sandboxId ? this.store.sandbox(task.sandboxId) : undefined;
+    // Without its sandbox only the plan text is left.
+    if (!sandbox) return [];
+    if (sandbox.status === 'stopped') await this.sandboxes.start(sandbox.id);
+    const dir = planDir(sandbox.workdir ?? '/workspace', task.id);
+    const listing = await this.files.list(sandbox.id, dir).catch(async (err: unknown) => {
+      // A missing folder holds no designs. Any other failure (sandbox broken or starting) refuses the apply: designs are never dropped silently.
+      if (await this.sandboxes.sh(sandbox.id, '[ ! -e "$P" ]', { P: dir }).then(() => true, () => false)) return { entries: [] };
+      throw err;
+    });
+    // Filtered before the limit, so stray or oversized files do not push designs out.
+    const names = listing.entries.filter(isDesignFile).map((e) => e.name);
+    if (names.length > MAX_ATTACHMENTS) throw new CocoonError('bad_request', t('error.attachmentTooMany', { max: MAX_ATTACHMENTS }));
+    const files: { name: string; type: AttachmentType; bytes: Buffer }[] = [];
+    for (const name of names) {
+      // Read through sandboxes.sh as the agent's user: a symlink or a spoofed listing reaches nothing the agent cannot read anyway.
+      const file = await this.files.read(sandbox.id, `${dir}/${name}`, MAX_ATTACHMENT_BYTES).catch(() => undefined);
+      if (!file || file.truncated) continue;
+      const bytes = Buffer.from(file.content, file.encoding);
+      const type = detectAttachmentType(bytes, name);
+      if (type) files.push({ name, type, bytes });
+    }
+    return files;
+  }
+
+  /** The planning agent finished a turn or exited: take over its plan file. An unreadable file keeps the previous plan. */
+  private async readPlan(taskId: string, agent: Agent): Promise<void> {
+    const workdir = this.store.sandbox(agent.sandboxId)?.workdir ?? '/workspace';
+    const file = await this.files.read(agent.sandboxId, `${planDir(workdir, taskId)}/plan.json`, 256 * 1024).catch(() => undefined);
+    // Planning ended or the task was deleted while the file was read.
+    const task = this.store.task(taskId);
+    if (!task || task.planAgentId !== agent.id) return;
+    const plan = parsePlan(file && !file.truncated && file.encoding === 'utf8' ? file.content : '');
+    if (plan.status === 'missing' && task.plan) return;
+    // An applied plan is the description already, not a new proposal (plan.json stays in the sandbox).
+    if (plan.status === 'ok' && plan.plan === task.description) {
+      if (!task.plan) return;
+      delete task.plan;
+    } else task.plan = plan;
+    this.save(task);
+  }
+
   // ── engine ─────────────────────────────────────────────────────────────────
 
   startEngine(): void {
     // Catch up with agents that changed (or tasks interrupted) while the server was down.
     for (const task of this.store.tasks()) {
+      if (task.noteKey === 'note.planStarting') {
+        // No planner start survives a restart.
+        clearNote(task);
+        this.save(task);
+      }
       if (task.status !== 'running') continue;
       const agent = task.agentId ? this.store.agent(task.agentId) : undefined;
       const runActive = task.runs.at(-1)?.agentId === task.agentId && task.runs.at(-1)?.outcome === 'running';
@@ -668,6 +843,11 @@ export class TaskService {
   private async onAgentUpdated(agent: Agent): Promise<void> {
     // Whoever stopped the agent expects it to exit: forget that for good once it has, whatever the task does meanwhile.
     const wasStopped = agent.status === 'exited' && this.stopping.delete(agent.id);
+    const planning = this.store.tasks().find((candidate) => candidate.planAgentId === agent.id);
+    if (planning) {
+      if (agent.status === 'done' || agent.status === 'exited') await this.readPlan(planning.id, agent);
+      return;
+    }
     const task = this.store.tasks().find((candidate) => candidate.agentId === agent.id && candidate.status === 'running') ?? this.revive(agent);
     if (!task || task.runs.at(-1)?.outcome !== 'running') return;
 
@@ -1061,7 +1241,8 @@ export class TaskService {
     const current = this.store.task(task.id);
     if (current) {
       current.sandboxId = sandboxId;
-      clearNote(current);
+      // A planner start keeps its note until the planner is there (task.plan tells a start in progress by it).
+      if (current.noteKey !== 'note.planStarting') clearNote(current);
       this.save(current);
     }
     task.sandboxId = sandboxId;
@@ -1203,11 +1384,17 @@ export class TaskService {
       run.outcome = 'stopped';
       run.finishedAt = new Date().toISOString();
     }
-    const agent = task.agentId ? this.store.agent(task.agentId) : undefined;
-    if (agent && agent.status !== 'exited') {
-      this.stopping.add(agent.id);
-      void this.agents.kill(agent.id).catch((err) => this.log(`stopping agent ${agent.id} failed`, err));
+    // Starting, queueing, deleting or moving a task also ends its planning.
+    for (const id of [task.agentId, task.planAgentId]) {
+      const agent = id ? this.store.agent(id) : undefined;
+      if (agent && agent.status !== 'exited') {
+        this.stopping.add(agent.id);
+        void this.agents.kill(agent.id).catch((err) => this.log(`stopping agent ${agent.id} failed`, err));
+      }
     }
+    delete task.planAgentId;
+    // A planner start that is cut short leaves no "starting" note behind.
+    if (task.noteKey === 'note.planStarting') clearNote(task);
   }
 
   /** Outdates the background starts of the task that are still in progress; returns the new generation. */
@@ -1252,6 +1439,9 @@ done`;
 const FRESH_RESULT_FILE_SCRIPT = `mkdir -p "$(dirname "$FILE")" && rm -f "$FILE"
 ${EXCLUDE_COCOON_SCRIPT}`;
 
+/** Where the planning agent of a task keeps its plan; .cocoon/ is excluded from every repository. */
+const planDir = (workdir: string, taskId: string) => `${workdir}/.cocoon/plan/${taskId}`;
+
 /** Image type by its first bytes (never by name or declared type, so the agent gets what the extension says). */
 export function detectImageType(bytes: Buffer): keyof typeof ATTACHMENT_TYPES | undefined {
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
@@ -1260,6 +1450,15 @@ export function detectImageType(bytes: Buffer): keyof typeof ATTACHMENT_TYPES | 
   if (head.startsWith('GIF87a') || head.startsWith('GIF89a')) return 'image/gif';
   if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'image/webp';
   return undefined;
+}
+
+/** SVG, HTML and Markdown come as text; the name says which. */
+const TEXT_TYPES = new Set<AttachmentType>(['image/svg+xml', 'text/html', 'text/markdown']);
+
+/** Raster images by their first bytes (whatever the name says), SVG, HTML and Markdown by the name if the content is UTF-8. */
+export function detectAttachmentType(bytes: Buffer, name: string): AttachmentType | undefined {
+  const named = attachmentTypeOf(name);
+  return detectImageType(bytes) ?? (named && TEXT_TYPES.has(named) && isUtf8(bytes) ? named : undefined);
 }
 
 /** Safe, unique file name with the extension of the type, e.g. "Bildschirmfoto 2026-11-13.PNG" → "Bildschirmfoto-2026-11-13.png". */
@@ -1279,7 +1478,7 @@ export function attachmentName(name: string, type: keyof typeof ATTACHMENT_TYPES
 }
 
 function attachmentInstructions(paths: string[]): string {
-  return `Images attached to this task (screenshots, mockups, …). Look at each of them before you start, e.g. with your tool for reading files or viewing images:\n${paths.map((p) => `- ${p}`).join('\n')}`;
+  return `Files attached to this task: images, UI mockups (.html), technical designs (.md). Read each before you start, e.g. with your tool for reading files or viewing images:\n${paths.map((p) => `- ${p}`).join('\n')}`;
 }
 
 /** Sandbox-name-safe slug, e.g. "Fix login bug!" → "fix-login-bug". */
