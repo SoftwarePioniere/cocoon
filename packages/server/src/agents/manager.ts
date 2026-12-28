@@ -640,6 +640,8 @@ export class AgentManager {
 function withOpenCodeStandalone(profile: AgentProfile, command: string[]): string[] {
   if (profileAdapter(profile) !== 'opencode' && profileTool(profile) !== 'opencode') return command;
   if (command.some((arg) => arg === '--standalone' || arg === '--server' || arg.startsWith('--server='))) return command;
+  // Wrapper commands (`bash -lc opencode`, `env … opencode`) must not get the flag after the wrapper's own binary.
+  if (command[0]!.split(/[\\/]/).pop() !== 'opencode') return command;
   return [command[0]!, '--standalone', ...command.slice(1)];
 }
 

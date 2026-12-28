@@ -348,6 +348,7 @@ export const DEFAULT_ALLOWLIST = [
   'files.pythonhosted.org',
   'generativelanguage.googleapis.com',
   'models.dev',
+  'models.opencode.ai',
   'opencode.ai',
 ];
 

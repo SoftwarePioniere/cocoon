@@ -73,4 +73,17 @@ describe('OpenCode 2 launching', () => {
     const agent = await spawnOpenCode(profile, ['local']);
     expect(agent.command).toEqual(profile.command);
   });
+
+  it('adds --standalone for an absolute opencode path', async () => {
+    const profile = { ...persisted, command: ['/opt/agents/bin/opencode'] };
+    const agent = await spawnOpenCode(profile, ['local']);
+    expect(agent.command).toEqual(['/opt/agents/bin/opencode', '--standalone']);
+  });
+
+  it('leaves wrapper commands alone instead of inserting --standalone after the wrapper', async () => {
+    for (const command of [['bash', '-lc', 'opencode'], ['env', 'FOO=bar', 'opencode']]) {
+      const agent = await spawnOpenCode({ ...persisted, command }, ['local']);
+      expect(agent.command).toEqual(command);
+    }
+  });
 });
