@@ -137,6 +137,7 @@ describe('Settings', () => {
     expect(settings.general.language).toBe('en');
     expect(settings.sandbox).toMatchObject({ image: 'cocoon/sandbox:latest', network: 'egress', workdir: '/workspace' });
     expect(settings.egress.credentialProxy).toBe(true);
+    expect(settings.egress.allowlist).toContain('models.opencode.ai');
     expect(settings.status).toEqual({ pollIntervalMs: 1000, idleAfterMs: 2500 });
     expect(settings.providers).toEqual({});
     expect(Object.keys(settings.agents)).toContain('claude-code');

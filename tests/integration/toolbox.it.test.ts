@@ -1,14 +1,65 @@
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { AGENT_TOOLS, AgentTool } from '../../packages/protocol/src/index.ts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { available, createSandbox, rpc, sh, waitFor } from './harness.ts';
+
+/** Fake chat model server on the host: records requests and answers OpenCode's streaming and non-streaming calls. */
+function fakeModelServer() {
+  const requests: { path: string; body: any }[] = [];
+  const server = createServer(async (req: IncomingMessage, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      requests.push({ path: req.url, body });
+      const text = 'hi from local';
+      const model = body?.model ?? 'opencode-smoke-model';
+      if (body?.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+        const id = 'chatcmpl-1';
+        const created = Math.floor(Date.now() / 1000);
+        const chunk = (delta: Record<string, unknown>, finish_reason: string | null = null) =>
+          `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+        res.write(chunk({ role: 'assistant', content: '' }));
+        res.write(chunk({ content: text }));
+        res.write(chunk({}, 'stop'));
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'opencode-smoke-model', context_length: 32768 }] }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  return { server, requests };
+}
 
 /** The slim image has no Node.js: agent CLIs must run with the toolbox's own (installed by the global setup). */
 describe.runIf(available)('slim image + agent toolbox', () => {
   let id: string;
   let previousProviders: Record<string, unknown> | undefined;
+  let fake: ReturnType<typeof fakeModelServer>;
 
   beforeAll(async () => {
     id = (await createSandbox({ name: 'toolbox' })).id;
+    fake = fakeModelServer();
+    await new Promise<void>((resolve) => fake.server.listen(0, '0.0.0.0', resolve));
+    const port = (fake.server.address() as AddressInfo).port;
     const settings = await rpc('settings.get');
     previousProviders = settings.providers;
     await rpc('settings.update', {
@@ -17,8 +68,9 @@ describe.runIf(available)('slim image + agent toolbox', () => {
         'opencode-smoke': {
           label: 'OpenCode start smoke test',
           kind: 'openai',
-          baseUrl: 'http://127.0.0.1:9/v1',
+          baseUrl: `http://localhost:${port}/v1`,
           auth: 'none',
+          apis: ['chat'],
           models: ['opencode-smoke-model'],
           defaultModel: 'opencode-smoke-model',
         },
@@ -28,6 +80,7 @@ describe.runIf(available)('slim image + agent toolbox', () => {
   afterAll(async () => {
     if (previousProviders) await rpc('settings.update', { providers: previousProviders }).catch(() => undefined);
     if (id) await rpc('sandbox.delete', { sandboxId: id }).catch(() => undefined);
+    fake?.server.close();
   });
 
   it('builds a slim image under 260 MB without Node.js, and a toolbox with Node.js', async () => {
@@ -94,6 +147,24 @@ describe.runIf(available)('slim image + agent toolbox', () => {
       const text = (await rpc('agent.read', { agentId: agent.id, lines: 80 })).text || screen;
       expect(after.status, `OpenCode custom-provider start exited:\n${text}`).not.toBe('exited');
       expect(text).not.toMatch(/unknown option|ConfigInvalidError|node: not found|error while loading shared libraries/i);
+    } finally {
+      await rpc('agent.kill', { agentId: agent.id }).catch(() => undefined);
+    }
+  });
+
+  it('sends the startup prompt to the configured provider instead of OpenCode Cloud', async () => {
+    fake.requests.length = 0;
+    const agent = await rpc('agent.spawn', { sandboxId: id, kind: 'opencode', providers: ['opencode-smoke'], prompt: 'say hi' });
+    try {
+      expect(agent.command).toEqual(['opencode', '--standalone']);
+      const request = await waitFor(
+        'OpenCode prompt request at the configured provider',
+        async () => fake.requests.find((r) => JSON.stringify(r.body?.messages ?? '').includes('say hi')),
+        120_000,
+      );
+      expect(request.path).toBe('/v1/chat/completions');
+      expect(request.body.model).toBe('opencode-smoke-model');
+      expect(fake.requests.every((r) => r.body.model === 'opencode-smoke-model')).toBe(true);
     } finally {
       await rpc('agent.kill', { agentId: agent.id }).catch(() => undefined);
     }
