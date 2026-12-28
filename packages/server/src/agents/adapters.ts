@@ -81,6 +81,9 @@ export function wireEndpoint(adapter: AgentAdapter, endpoint: ModelEndpoint): Ad
         $schema: 'https://opencode.ai/config.json',
         update: 'disable',
         share: 'disabled',
+        // Without its built-in cloud models, OpenCode's startup-prompt fallback can only pick the wired provider,
+        // even if it submits before the location config (which carries `model`) has loaded.
+        disabled_providers: ['opencode'],
         providers: {
           [PROVIDER_ID]: {
             package:

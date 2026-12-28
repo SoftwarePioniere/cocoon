@@ -101,7 +101,13 @@ describe('wireEndpoint', () => {
       expect(wiring.files).toEqual([]);
       expect(wiring.env[LLM_KEY_ENV]).toBe('cocoon-placeholder-key');
       const config = configOf(wiring);
-      expect(config).toMatchObject({ $schema: 'https://opencode.ai/config.json', update: 'disable', share: 'disabled', model: 'cocoon/qwen3-coder-30b' });
+      expect(config).toMatchObject({
+        $schema: 'https://opencode.ai/config.json',
+        update: 'disable',
+        share: 'disabled',
+        disabled_providers: ['opencode'],
+        model: 'cocoon/qwen3-coder-30b',
+      });
       expect(config).not.toHaveProperty('autoupdate');
       expect(config).not.toHaveProperty('provider');
       expect(config.providers.cocoon).toEqual({
