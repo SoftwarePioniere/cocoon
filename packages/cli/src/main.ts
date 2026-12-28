@@ -331,6 +331,43 @@ workspaces.command('rm <workspaceId>').option('--delete-sandboxes').action(async
   print(await client().call('workspace.delete', { workspaceId, deleteSandboxes: Boolean(o.deleteSandboxes) })),
 );
 
+// Jira credentials only come from stdin. Never put API tokens in command arguments or shell history.
+const jira = program.command('jira').description('personal Jira Cloud connection and issue import');
+jira.command('status').action(async () => print(await client().call('jira.status')));
+jira.command('connect <site> <email>')
+  .description('verify and save a Jira Cloud connection, reading the API token from stdin')
+  .option('--classic', 'use an API token without scopes')
+  .action(async (site, email, options) => {
+    if (process.stdin.isTTY) throw new Error('pipe the Jira API token to stdin');
+    const c = client();
+    const previous = await c.call('jira.status');
+    print(await c.call('jira.configure', { site, email, scoped: !options.classic, token: (await readStdin()).trim(), previousId: previous?.id ?? null }));
+  });
+async function connectedJira() {
+  const c = client();
+  const connection = await c.call('jira.status');
+  if (!connection) throw new Error('connect Jira in Settings or use jira connect first');
+  return { c, connectionId: connection.id };
+}
+jira.command('disconnect').action(async () => {
+  const { c, connectionId } = await connectedJira();
+  print(await c.call('jira.disconnect', { connectionId }));
+});
+jira.command('search <workspaceId>')
+  .option('--jql <query>', 'JQL or a single issue key')
+  .option('--cursor <token>', 'nextPageToken returned by the previous search')
+  .action(async (workspaceId, options) => {
+    const { c, connectionId } = await connectedJira();
+    print(await c.call('jira.issues', { workspaceId, connectionId, jql: options.jql, nextPageToken: options.cursor }));
+  });
+jira.command('import <workspaceId> <issueIds...>')
+  .description('import numeric issue IDs returned by jira search')
+  .option('--queue', 'put issues in the queue, where auto-run can start them')
+  .action(async (workspaceId, issueIds, options) => {
+    const { c, connectionId } = await connectedJira();
+    print(await c.call('jira.import_issues', { workspaceId, connectionId, issueIds, status: options.queue ? 'queued' : 'backlog' }));
+  });
+
 const tasks = program.command('task').description('tasks on the board, run by agents or workflows');
 tasks.command('ls').option('--workspace <id>').action(async (o) => {
   const rows = await client().call('task.list', { workspaceId: o.workspace });
@@ -362,6 +399,17 @@ tasks
     print(o.start ? await c.call('task.start', { taskId: task.id }) : task);
   });
 tasks.command('get <taskId>').action(async (taskId) => print(await client().call('task.get', { taskId })));
+tasks.command('share <taskId> <username>').description('share task text, status and priority').action(async (taskId, username) =>
+  print(await client().call('task.share', { taskId, username })),
+);
+tasks.command('unshare <taskId> <username>').description('revoke access to the original').action(async (taskId, username) =>
+  print(await client().call('task.unshare', { taskId, username })),
+);
+tasks.command('recipients <taskId>').action(async (taskId) => print(await client().call('task.recipients', { taskId })));
+tasks.command('shared').description('tasks shared with me').action(async () => print(await client().call('task.shared', {})));
+tasks.command('copy-shared <taskId> <workspaceId>').description('copy a shared task into my backlog').action(async (taskId, workspaceId) =>
+  print(await client().call('task.copy_shared', { taskId, workspaceId })),
+);
 tasks.command('start <taskId>').action(async (taskId) => print(await client().call('task.start', { taskId })));
 tasks.command('approve <taskId>').action(async (taskId) => print(await client().call('task.approve', { taskId })));
 tasks.command('reject <taskId> <feedback>').action(async (taskId, feedback) => print(await client().call('task.reject', { taskId, feedback })));

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useSearchParams } from 'react-router-dom';
-import { localize, type Task, type TaskRun } from '@cocoon/protocol';
+import { jiraLink, localize, type Task, type TaskRun } from '@cocoon/protocol';
 import {
   GitBranch,
   CircleDot,
@@ -43,6 +43,7 @@ import { ReportBadge, ScheduledTag } from '../schedules/ScheduleBits';
 import { WorkspaceTag } from '../WorkspaceSwitcher';
 import { PriorityIcon, Section, StageChips, TaskStatusBadge } from './TaskBits';
 import { TaskImageGallery } from './TaskImages';
+import { ShareTask } from './TaskSharing';
 import { PlanDialog, PlanningSection } from './TaskPlanning';
 import { useOpenInCockpit, useOpenTask, useTaskActions } from './useTaskActions';
 
@@ -165,6 +166,7 @@ function TaskDetail({ task, allTasks, onClose }: { task: Task; allTasks: Task[];
         <div className="mb-1 flex flex-wrap items-center gap-2">
           <WorkspaceTag workspaceId={task.workspaceId} />
           <TaskStatusBadge status={s} />
+          <ShareTask key={task.id} taskId={task.id} />
           {task.priority !== 'normal' && <Badge tone={task.priority === 'high' ? 'red' : 'slate'}>{t(`task.priority.${task.priority}`)}</Badge>}
         </div>
       </DrawerHeader>
@@ -331,6 +333,16 @@ function TaskDetail({ task, allTasks, onClose }: { task: Task; allTasks: Task[];
                   <Link to={`/workspaces/${task.workspaceId}/schedules`} onClick={onClose} className="hover:underline">
                     <ScheduledTag name={schedule?.name} />
                   </Link>
+                </dd>
+              </>
+            )}
+            {task.jira && (
+              <>
+                <dt className="text-fg-muted">Jira</dt>
+                <dd>
+                  <a href={jiraLink(task.jira)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 text-accent hover:underline">
+                    {task.jira.key} <ExternalLink className="size-3.5" />
+                  </a>
                 </dd>
               </>
             )}

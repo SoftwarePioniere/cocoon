@@ -10,6 +10,7 @@ import { useSaveSecret } from '../../api/useSaveSecret';
 import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
 import { Card, CardHeader } from '../../components/Card';
+import { JiraSettings } from '../../components/tasks/JiraImport';
 import { CodexLoginButton } from '../../components/CodexLoginDialog';
 import { ConfirmDialog, Dialog } from '../../components/Dialog';
 import { Field, Input } from '../../components/Field';
@@ -34,7 +35,7 @@ export function SecretsSettings() {
   const del = useAction((name: string) => rpc('secrets.delete', { name }), {
     success: (_, name) => t('secrets.deleted', { name: secretLabel(name, lang) }),
     error: t('common.deleteFailed'),
-    invalidate: [qk.secrets, qk.setup],
+    invalidate: [qk.secrets, qk.setup, ['github.issues'], ['models.list']],
     onSuccess: () => setToDelete(null),
   });
 
@@ -98,6 +99,8 @@ export function SecretsSettings() {
           </ul>
         )}
       </Card>
+
+      <JiraSettings />
 
       <Card>
         <CardHeader
@@ -250,7 +253,7 @@ function AddSecretDialog({ open, onClose, github = false }: { open: boolean; onC
   const save = useAction(() => rpc('secrets.set', { name, value }), {
     success: t('secrets.add.success'),
     error: t('common.saveFailed'),
-    invalidate: [qk.secrets],
+    invalidate: [qk.secrets, qk.setup, ['github.issues'], ['models.list']],
     onSuccess: () => {
       setName(github ? 'GITHUB_TOKEN_' : '');
       setValue('');

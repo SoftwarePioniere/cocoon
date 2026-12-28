@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { DisplayName, Identity, SetupLink, UserInfo, UserRole, Username } from './auth.ts';
-import { CockpitLayout, GithubIssues, Task, TaskAttachment, TaskPriority, TaskStatus, Workspace, WORKSPACE_KEY, WorkspaceReview } from './orchestration.ts';
+import {
+  CockpitLayout, GithubIssues, JiraConnection, JiraId, JiraIssue, JIRA_DEFAULT_JQL, JIRA_PAGE_SIZE,
+  SharedTask, Task, TaskAttachment, TaskPriority, TaskStatus, Workspace, WORKSPACE_KEY, WorkspaceReview,
+} from './orchestration.ts';
 import {
   ActivityEntry,
   Agent,
@@ -711,6 +714,26 @@ export const methods = {
     result: z.array(Task),
   },
   'task.get': { description: 'Gets one task.', mcp: true, params: TaskRef, result: Task },
+  'task.share': {
+    description: 'Gives a user read access to the task text, priority and status.',
+    params: TaskRef.extend({ username: Username }), result: Ok,
+  },
+  'task.unshare': {
+    description: 'Revokes a task share.',
+    params: TaskRef.extend({ username: Username }), result: Ok,
+  },
+  'task.recipients': {
+    description: 'Usernames with access to this task.',
+    params: TaskRef, result: z.array(z.string()),
+  },
+  'task.shared': {
+    description: 'Live read-only tasks shared with this account.',
+    params: Empty, result: z.array(SharedTask),
+  },
+  'task.copy_shared': {
+    description: 'Copies shared text and priority to the caller’s own backlog.',
+    params: TaskRef.extend({ workspaceId: z.string() }), result: Task,
+  },
   'task.create': {
     description: 'Creates a task in a workspace (status backlog by default; "queued" lets auto-run start it).',
     mcp: true,
@@ -722,6 +745,42 @@ export const methods = {
     mcp: true,
     params: TaskRef.extend(TaskInput.partial().shape).extend({ status: TaskStatus.optional(), order: z.number().optional() }),
     result: Task,
+  },
+  'jira.status': {
+    description: 'Returns the personal Jira Cloud connection without credentials.',
+    params: Empty,
+    result: JiraConnection.nullable(),
+  },
+  'jira.configure': {
+    description: 'Verifies and stores a personal Jira Cloud connection.',
+    params: JiraConnection.omit({ id: true }).extend({
+      token: z.string().trim().min(1).max(4096).regex(/^\S+$/),
+      previousId: z.uuid().nullable(),
+    }),
+    result: JiraConnection,
+  },
+  'jira.disconnect': {
+    description: 'Removes the personal Jira connection. Imported tasks stay in the workspace.',
+    params: z.object({ connectionId: z.uuid() }),
+    result: Ok,
+  },
+  'jira.issues': {
+    description: 'Searches Jira Cloud with JQL and marks issues already imported in this workspace.',
+    params: WorkspaceRef.extend({
+      connectionId: z.uuid(),
+      jql: z.string().trim().min(1).max(4096).default(JIRA_DEFAULT_JQL),
+      nextPageToken: z.string().min(1).max(8192).optional(),
+    }),
+    result: z.object({ issues: z.array(JiraIssue), nextPageToken: z.string().optional() }),
+  },
+  'jira.import_issues': {
+    description: 'Imports selected Jira Cloud issues once per workspace and site. Defaults to the backlog.',
+    params: WorkspaceRef.extend({
+      connectionId: z.uuid(),
+      issueIds: z.array(JiraId).min(1).max(JIRA_PAGE_SIZE),
+      status: z.enum(['backlog', 'queued']).default('backlog'),
+    }),
+    result: z.object({ tasks: z.array(Task), skipped: z.number().int() }),
   },
   'github.issues': {
     description: 'Lists the open GitHub issues of the workspace repositories, sorted into bugs and features (with the task each was imported as).',

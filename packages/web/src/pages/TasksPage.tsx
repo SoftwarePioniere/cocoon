@@ -8,6 +8,8 @@ import { Callout } from '../components/HelpText';
 import { ErrorState, LoadingState } from '../components/States';
 import { IssueBadges } from '../components/tasks/IssueImport';
 import { AutomationBar } from '../components/tasks/AutomationBar';
+import { SharedTasks } from '../components/tasks/TaskSharing';
+import { JiraImport } from '../components/tasks/JiraImport';
 import { TaskBoard } from '../components/tasks/TaskBoard';
 import { WorkspaceSwitcher } from '../components/WorkspaceSwitcher';
 import { useT } from '../i18n';
@@ -34,12 +36,15 @@ export function TasksPage() {
             <ButtonLink to="/cockpit" icon={<MonitorPlay className="size-4" />}>
               {t('layout.nav.cockpit')}
             </ButtonLink>
+            <JiraImport workspace={workspace} />
             <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => dialogs.task({ workspaceId: workspace?.id })} disabled={workspaces.data?.length === 0}>
               {t('taskDialog.newTitle')}
             </Button>
           </>
         }
       />
+
+      <SharedTasks workspaceId={workspace?.id} />
 
       {tasks.isLoading || workspaces.isLoading ? (
         <LoadingState />
